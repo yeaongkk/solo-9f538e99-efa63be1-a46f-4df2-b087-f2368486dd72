@@ -21,6 +21,9 @@
 
 重排场景（换入失败后）可通过 ``precomputed`` / ``pre_skipped`` 告知规划器
 哪些专家在失败前已经实算/省算：它们不产生任何成本，也不再出现在待处置列表。
+
+``isolated`` 为网关校验发现坏行后隔离的 ``(卡, 专家)`` 组合：该卡不得再以
+本地/跨卡/换入等任何方式送算该专家，只剩省算或整体放弃 token 两条路。
 """
 from __future__ import annotations
 
@@ -94,6 +97,11 @@ def _skip_ok(token: dict, expert: int, coef: float) -> bool:
     return skip_error_bound(expert, coef) <= token["error_cap"] + 1e-12
 
 
+def _pair_ok(card: str, expert: int, isolated: set[tuple[str, int]]) -> bool:
+    """隔离组合 ``(卡, 专家)`` 不得再以任何形式被送算（swap/cross/local）。"""
+    return (card, expert) not in isolated
+
+
 # --------------------------------------------------------------------------- #
 # 深度优先搜索（记忆化）
 # --------------------------------------------------------------------------- #
@@ -103,30 +111,37 @@ def _search(
     swap_limit: int,
     cross_limit: int,
     allow_drop: bool,
+    isolated: Optional[set[tuple[str, int]]] = None,
 ) -> PlanResult:
     n = len(tokens)
     memo: dict = {}
+    isolated = isolated or set()
 
     def expert_choices(token: dict, expert: int, coef: float,
                        view: dict[str, int]) -> list[list[Action]]:
-        """给定当前驻留视图，生成单个专家的所有合法处置（含处置后视图）。"""
+        """给定当前驻留视图，生成单个专家的所有合法处置（含处置后视图）。
+
+        ``(卡, 专家)`` 已隔离时，该卡上不得再以任何方式送算该专家：
+        本地/跨卡/换入该专家全部剔除，只剩省算（if legal）或放弃 token。
+        """
         home = token["home_card"]
+        other = OTHER[home]
         choices: list[list[Action]] = []
-        if view[home] == expert:
+        if view[home] == expert and _pair_ok(home, expert, isolated):
             choices.append([Action("compute", token["token_id"], expert, home,
                                    reason="本地实算")])
         else:
-            other = OTHER[home]
-            if view[other] == expert:
+            if view[other] == expert and _pair_ok(other, expert, isolated):
                 choices.append([Action(
                     "compute", token["token_id"], expert, other,
                     cross=True, cost_cross=1, reason="跨卡送算")])
-            choices.append([
-                Action("swap", token["token_id"], expert, home, cost_swap=1,
-                       reason=f"卡{home}换入专家{expert}"),
-                Action("compute", token["token_id"], expert, home,
-                       reason="换入后本地实算"),
-            ])
+            if _pair_ok(home, expert, isolated):
+                choices.append([
+                    Action("swap", token["token_id"], expert, home, cost_swap=1,
+                           reason=f"卡{home}换入专家{expert}"),
+                    Action("compute", token["token_id"], expert, home,
+                           reason="换入后本地实算"),
+                ])
         if token["already_skipped"] == 0 and _skip_ok(token, expert, coef):
             choices.append([Action("skip", token["token_id"], expert, home,
                                    reason="省算（误差界达标）")])
@@ -275,17 +290,24 @@ def _build_result(actions: list[Action], tokens: list[dict],
 def plan_full(tokens: list[dict], residency: dict[str, int],
               swap_limit: int, cross_limit: int,
               precomputed: Optional[dict[str, set[int]]] = None,
-              pre_skipped: Optional[dict[str, set[int]]] = None) -> PlanResult:
-    """尝试在双限内交齐全部 token；不可行则 feasible=False。"""
+              pre_skipped: Optional[dict[str, set[int]]] = None,
+              isolated: Optional[set[tuple[str, int]]] = None) -> PlanResult:
+    """尝试在双限内交齐全部 token；不可行则 feasible=False。
+
+    ``isolated`` 为已隔离的 ``(卡, 专家)`` 组合，规划时必须避开。
+    """
     norm = _normalise_tokens(tokens, precomputed, pre_skipped)
-    result = _search(norm, residency, swap_limit, cross_limit, allow_drop=False)
+    result = _search(norm, residency, swap_limit, cross_limit, allow_drop=False,
+                     isolated=isolated)
     return result
 
 
 def plan_partial(tokens: list[dict], residency: dict[str, int],
                  swap_limit: int, cross_limit: int,
                  precomputed: Optional[dict[str, set[int]]] = None,
-                 pre_skipped: Optional[dict[str, set[int]]] = None) -> PlanResult:
+                 pre_skipped: Optional[dict[str, set[int]]] = None,
+                 isolated: Optional[set[tuple[str, int]]] = None) -> PlanResult:
     """按余额重排：允许放弃 token，最大化交付数与完整计算数。"""
     norm = _normalise_tokens(tokens, precomputed, pre_skipped)
-    return _search(norm, residency, swap_limit, cross_limit, allow_drop=True)
+    return _search(norm, residency, swap_limit, cross_limit, allow_drop=True,
+                   isolated=isolated)

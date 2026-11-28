@@ -21,7 +21,8 @@ if INITIAL_EXPERT not in EXPERT_IDS:
 
 app = FastAPI(title=f"边缘 MoE 专家进程 - 卡 {CARD_ID}", version="1.0.0")
 
-_state: dict = {"resident": INITIAL_EXPERT, "compute_calls": 0, "swap_calls": 0}
+_state: dict = {"resident": INITIAL_EXPERT, "compute_calls": 0, "swap_calls": 0,
+                "fault_calls": 0}
 
 
 @app.get("/card")
@@ -31,6 +32,7 @@ def card_status() -> dict:
         "resident_expert": _state["resident"],
         "compute_calls": _state["compute_calls"],
         "swap_calls": _state["swap_calls"],
+        "fault_calls": _state["fault_calls"],
         "matrices": matrix_snapshot(),
     }
 
@@ -61,18 +63,31 @@ def swap_in(body: SwapIn) -> dict:
 
 @app.post("/compute")
 def compute(body: ComputeIn) -> dict:
-    """按专家成批实算：一次调用处理一个专家下的多条 token。"""
+    """按专家成批实算：一次调用处理一个专家下的多条 token。
+
+    ``fault_row``（1 起算）指定本批中的一行做错算：该行输出首分量加
+    ``fault_delta``，同批其余行保持原值。错误由网关复核发现并隔离本组合。
+    """
     if body.expert_id != _state["resident"]:
         raise HTTPException(
             409,
             f"卡 {CARD_ID} 当前驻留专家 {_state['resident']}，"
             f"无法计算专家 {body.expert_id}（需要先换入）",
         )
+    if body.fault_row is not None and body.fault_row > len(body.token_ids):
+        raise HTTPException(
+            400,
+            f"fault_row={body.fault_row} 超出本批 {len(body.token_ids)} 行",
+        )
     outputs = []
-    for tid, vec in zip(body.token_ids, body.vectors):
+    for row, (tid, vec) in enumerate(zip(body.token_ids, body.vectors), start=1):
         y = expert_output(body.expert_id, np.asarray(vec, dtype=float))
+        if row == body.fault_row:
+            y[0] += body.fault_delta
         outputs.append({"token_id": tid, "output": y.tolist()})
     _state["compute_calls"] += 1
+    if body.fault_row is not None:
+        _state["fault_calls"] += 1
     return {
         "card_id": CARD_ID,
         "expert_id": body.expert_id,
@@ -86,4 +101,5 @@ def reset() -> dict:
     _state["resident"] = INITIAL_EXPERT
     _state["compute_calls"] = 0
     _state["swap_calls"] = 0
+    _state["fault_calls"] = 0
     return {"card_id": CARD_ID, "resident_expert": INITIAL_EXPERT}

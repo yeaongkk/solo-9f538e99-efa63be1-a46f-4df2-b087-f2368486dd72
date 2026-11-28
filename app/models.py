@@ -12,7 +12,9 @@ class SessionRequest(BaseModel):
     """Initial expert residency.
 
     Two independent worker processes each resident exactly one expert; the
-    third expert starts swapped out.  This call also resets all batch state.
+    third expert starts swapped out.  This call also resets all batch state,
+    but deliberately keeps the gateway's isolated (card, expert) pairs: those
+    survive until the gateway process restarts.
     """
 
     card_a_expert: int = Field(..., ge=0, le=2, description="专家初始驻留在卡 A")
@@ -75,13 +77,46 @@ class BatchRequest(BaseModel):
         return self
 
 
+class FaultInjection(BaseModel):
+    """错算注入：在 /docs 中选一组专家送算及其中一行。
+
+    执行端收到该 ``(卡, 专家)`` 组合的第一批 compute 时，把选中行输出向量的
+    首分量加上 ``delta``（0.5～2），同组其余行保持原值。行可用 1 起算的
+    ``row`` 指定，也可用 ``token_id`` 指定（``token_id`` 优先）。
+    """
+
+    card: CardId = Field(..., description="故障卡")
+    expert_id: int = Field(..., ge=0, le=2, description="故障专家")
+    row: int = Field(1, ge=1, description="该组内第几行（1 起算）")
+    token_id: Optional[str] = Field(
+        default=None,
+        description="可选：按 token 选中该组中的一行（优先于 row）",
+    )
+    delta: float = Field(
+        1.0, ge=0.5, le=2.0, description="加到该行输出首分量的偏移量（0.5～2）"
+    )
+
+    @field_validator("expert_id")
+    @classmethod
+    def _expert_ok(cls, v: int) -> int:
+        from .experts import EXPERT_IDS
+
+        if v not in EXPERT_IDS:
+            raise ValueError(f"专家编号必须属于 {list(EXPERT_IDS)}")
+        return v
+
+
 class OpenBatchRequest(BatchRequest):
-    """开批请求；可指定第几次换入注入一次失败（仅模拟一次）。"""
+    """开批请求；可指定一次换入失败，或注入一行错算。"""
 
     fail_swap_index: Optional[int] = Field(
         default=None,
         ge=1,
         description="1 起算：让第 N 次换入调用失败；留空表示不注入失败",
+    )
+    fault: Optional[FaultInjection] = Field(
+        default=None,
+        description="可选：选一组送算及其中一行，让执行端模拟错算",
     )
 
 
@@ -89,6 +124,13 @@ class ComputeIn(BaseModel):
     expert_id: int
     token_ids: list[str] = Field(..., min_length=1)
     vectors: list[list[float]] = Field(..., min_length=1)
+    fault_row: Optional[int] = Field(
+        default=None, ge=1,
+        description="本次调用中第几行（1 起算）错算；留空表示不注入",
+    )
+    fault_delta: float = Field(
+        default=1.0, ge=0.5, le=2.0, description="错算行首分量偏移量"
+    )
 
     @model_validator(mode="after")
     def _aligned(self) -> "ComputeIn":

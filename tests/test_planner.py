@@ -116,3 +116,45 @@ def test_six_token_search_performance():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_isolated_pair_is_never_dispatched():
+    # 隔离 (A, 2) 后，t1 需要专家 0(本地) + 2：不能再本地/跨卡/换入送算，
+    # cap 紧不能省 -> 双限内无解
+    iso = {("A", 2)}
+    r = plan_full([tok("t1", "A", [0, 2])], RES, 2, 2, isolated=iso)
+    assert not r.feasible
+    # cap 够大时可以省掉专家 2 交付
+    bound = skip_error_bound(2, 0.5)
+    r = plan_full([tok("t1", "A", [0, 2], cap=bound + 1e-9)], RES, 2, 2,
+                  isolated=iso)
+    assert r.feasible and r.skipped == [("t1", 2)]
+    assert r.swaps_used == 0 and r.cross_used == 0
+
+
+def test_isolation_allows_other_card_for_same_expert():
+    # 隔离 (A, 2) 不影响 (B, 2)：专家 2 正驻留 B，t1 归属 B 可本地实算；
+    # 专家 0 驻留 A，跨卡 1 条到 A 仍合法
+    t = tok("t1", "B", [0, 2], cap=0.01)
+    r = plan_full([t], {"A": 0, "B": 2}, 0, 1, isolated={("A", 2)})
+    assert r.feasible and r.swaps_used == 0 and r.cross_used == 1
+
+
+def test_isolation_blocks_cross_card_too():
+    # 卡 B 驻留专家 2；隔离 (B, 2) 后 t1(A) 不能跨卡到 B 算专家 2
+    r = plan_full([tok("t1", "A", [0, 2])], {"A": 0, "B": 2}, 0, 1,
+                  isolated={("B", 2)})
+    assert not r.feasible
+
+
+def test_isolation_blocks_swap_into_pair():
+    # 换入卡 A 的专家 2 被隔离：既不能换入，双限再多也无解
+    r = plan_full([tok("t1", "A", [0, 2])], RES, 5, 5,
+                  isolated={("A", 2)})
+    assert not r.feasible
+
+
+def test_partial_replan_avoids_isolated_pair():
+    toks = [tok("t1", "A", [0, 2]), tok("t2", "A", [0, 1])]
+    r = plan_partial(toks, RES, 2, 0, isolated={("A", 2)})
+    assert r.feasible and r.delivered == ["t2"] and r.dropped == ["t1"]

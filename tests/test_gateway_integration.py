@@ -5,7 +5,9 @@
 * 无解批次：409 不开批，部分最优解随响应返回；
 * 模拟一次换入失败：照计次数、驻留/结果保留、按余额只重排未交付项；
 * 失败后被迫省算的恢复路径；
-* 已交付输出随时可查。
+* 已交付输出随时可查；
+* 错算注入：网关整组校验、定位坏行、按原实算精度修复、隔离组合；
+* 隔离跨批持续生效：新批规划/开批与失败重排都避开该组合。
 """
 from __future__ import annotations
 
@@ -24,6 +26,7 @@ class FakeWorkers:
         self.resident = {"A": 0, "B": 1}
         self.compute_calls = {"A": 0, "B": 0}
         self.swap_calls = {"A": 0, "B": 0}
+        self.compute_log: list[dict] = []
 
     def reset(self) -> None:
         self.__init__()
@@ -36,14 +39,23 @@ class FakeWorkers:
         return {"card_id": card, "resident_expert": expert_id, "ok": True}
 
     async def compute(self, card: str, expert_id: int,
-                      items: list[tuple[str, list[float]]]):
+                      items: list[tuple[str, list[float]]],
+                      fault_row: int | None = None, fault_delta: float = 1.0):
         assert expert_id == self.resident[card], (
             f"卡 {card} 驻留 {self.resident[card]} 却被要求算 {expert_id}")
         outputs = []
-        for tid, vec in items:
+        for row, (tid, vec) in enumerate(items, start=1):
             y = EXPERT_MATRICES[expert_id] @ np.asarray(vec, dtype=float)
+            if fault_row is not None and row == fault_row:
+                y = y.copy()
+                y[0] += fault_delta
             outputs.append({"token_id": tid, "output": y.tolist()})
         self.compute_calls[card] += 1
+        self.compute_log.append({
+            "card": card, "expert_id": expert_id,
+            "token_ids": [t for t, _ in items],
+            "fault_row": fault_row,
+        })
         return {"card_id": card, "expert_id": expert_id,
                 "batch_size": len(items), "outputs": outputs}
 
@@ -58,6 +70,11 @@ def client(monkeypatch):
         fake.reset()
 
     monkeypatch.setattr(gateway, "worker_reset", _reset)
+    # 隔离集合是网关进程级状态：每个用例从干净状态开始
+    monkeypatch.setattr(gateway, "ISOLATED", {})
+    monkeypatch.setattr(gateway, "FAULT", None)
+    monkeypatch.setattr(gateway, "FAULT_STATUS", None)
+    monkeypatch.setattr(gateway, "BATCH_SEQ", 0)
     c = TestClient(gateway.app)
     c.post("/session", json={"card_a_expert": 0, "card_b_expert": 1})
     c.fake = fake  # type: ignore[attr-defined]
@@ -271,3 +288,235 @@ def test_repeated_open_batch_resets_workers_to_initial_residency(client):
     assert resp.json()["status"] == "delivered"
     # 第一批的 token 在新批次状态里已查不到
     assert client.get("/tokens/t1").status_code == 404
+
+
+# --------------------------------------------------------------------------- #
+# 错算：校验、修复、隔离
+# --------------------------------------------------------------------------- #
+def _exact(token: dict, skipped=()) -> list[float]:
+    x = np.asarray(token["vector"], dtype=float)
+    out = np.zeros(3)
+    for e, c in zip(token["experts"], token["coefficients"]):
+        if e not in skipped:
+            out += c * (EXPERT_MATRICES[e] @ x)
+    return out.tolist()
+
+
+def test_bad_row_is_repaired_and_pair_isolated(client):
+    # 三个 token 都在卡 A、专家 0 本地，成一批；第 2 行错算 +1.5
+    t1 = _token("t1", "A", [0, 1], coefs=(0.5, 0.5), cap=0.01)
+    t2 = _token("t2", "A", [0, 1], coefs=(0.5, 0.5), cap=0.01)
+    t3 = _token("t3", "A", [0, 1], coefs=(0.5, 0.5), cap=0.01)
+    # 专家 1 驻留 B，三个 token 各跨卡 1 条
+    body = {
+        "swap_limit": 0, "cross_limit": 3,
+        "fault": {"card": "A", "expert_id": 0, "row": 2, "delta": 1.5},
+        "tokens": [t1, t2, t3],
+    }
+    resp = client.post("/batch/open", json=body)
+    assert resp.status_code == 200
+    st = resp.json()
+
+    # 坏行 token = 组内第 2 行 t2；隔离 (A, 0)
+    assert st["bad_row"]["card"] == "A"
+    assert st["bad_row"]["expert_id"] == 0
+    assert st["bad_row"]["token_id"] == "t2"
+    assert st["isolated"] == [
+        {"card": "A", "expert_id": 0, "token_id": "t2",
+         "isolated_at_batch": 1}
+    ]
+    assert st["fault"]["state"] == "injected"
+    assert st["fault"]["token_id"] == "t2"
+
+    # 每组网关矩阵乘向量次数：故障组 1 + ceil(log2 3) = 3；总花费与逐组一致
+    groups = st["usage"]["compute_batches"]
+    assert groups[0]["gateway_matvec"] == 3
+    assert all(g["gateway_matvec"] <= 4 for g in groups)
+    assert st["usage"]["gateway_matvec_total"] == sum(
+        g["gateway_matvec"] for g in groups)
+    assert [g["gateway_matvec"] for g in st["matvec_by_group"]] == [
+        g["gateway_matvec"] for g in groups]
+
+    # 坏行恢复原实算精度；同组好行沿用原值；两个专家都实算，误差界 0
+    for t in (t1, t2, t3):
+        rec = client.get(f"/tokens/{t['token_id']}").json()
+        assert rec["status"] == "delivered"
+        assert rec["fully_computed"] and rec["error_bound"] == 0.0
+        np.testing.assert_allclose(rec["output"], _exact(t), atol=1e-12)
+
+
+def test_bad_row_with_skip_keeps_other_expert_skipped(client):
+    cap = skip_error_bound(1, 0.5) + 1e-9      # 专家 1 的系数 0.5 可省
+    toks = [_token(f"t{i}", "A", [0, 1], coefs=(0.5, 0.5), cap=cap)
+            for i in range(3)]
+    body = {"swap_limit": 0, "cross_limit": 0,
+            "fault": {"card": "A", "expert_id": 0, "row": 1, "delta": 1.0},
+            "tokens": toks}
+    st = client.post("/batch/open", json=body).json()
+    assert st["status"] == "delivered"
+    assert st["bad_row"]["token_id"] == "t0"
+    for t in toks:
+        rec = client.get(f"/tokens/{t['token_id']}").json()
+        assert rec["skipped_experts"] == [1]
+        np.testing.assert_allclose(rec["output"], _exact(t, {1}), atol=1e-12)
+
+
+def test_fault_by_token_id_targets_that_row(client):
+    cap = skip_error_bound(1, 0.1) + 0.01
+    t1 = _token("t1", "A", [0, 1], coefs=(0.9, 0.1), cap=cap)
+    t2 = _token("t2", "A", [0, 1], coefs=(0.9, 0.1), cap=cap)
+    body = {"swap_limit": 0, "cross_limit": 0,
+            "fault": {"card": "A", "expert_id": 0, "token_id": "t2",
+                      "delta": 0.5},
+            "tokens": [t1, t2]}
+    st = client.post("/batch/open", json=body).json()
+    assert st["bad_row"]["token_id"] == "t2"
+    assert st["fault"]["state"] == "injected"
+    assert st["status"] == "delivered"
+
+
+def test_isolation_persists_and_next_batch_avoids_pair(client):
+    t1 = _token("t1", "A", [0, 1], coefs=(0.5, 0.5), cap=0.01)
+    st = client.post("/batch/open", json={
+        "swap_limit": 0, "cross_limit": 1,
+        "fault": {"card": "A", "expert_id": 0, "row": 1, "delta": 1.0},
+        "tokens": [t1],
+    }).json()
+    assert st["bad_row"]["token_id"] == "t1"
+
+    # /session 不清隔离
+    r = client.post("/session", json={"card_a_expert": 0, "card_b_expert": 1})
+    assert r.json()["isolated"] == [
+        {"card": "A", "expert_id": 0, "token_id": "t1", "isolated_at_batch": 1}
+    ]
+    assert client.get("/isolation").json()["isolated"][0]["expert_id"] == 0
+
+    # 新批必须避开 (A,0)：专家 0 又驻留 A 也不能本地算，cap 紧 -> 无解 409
+    t2 = _token("t2", "A", [0, 1], coefs=(0.5, 0.5), cap=0.01)
+    r = client.post("/batch/open",
+                    json={"swap_limit": 2, "cross_limit": 0, "tokens": [t2]})
+    assert r.status_code == 409
+    assert r.json()["detail"]["isolated"][0]["expert_id"] == 0
+
+    # /batch/plan 同样避开，且不触碰 worker
+    before = client.fake.compute_calls
+    plan = client.post("/batch/plan", json={
+        "swap_limit": 2, "cross_limit": 2, "tokens": [t2]}).json()
+    assert not plan["feasible"]
+    assert plan["isolated"][0]["expert_id"] == 0
+    assert client.fake.compute_calls == before
+
+
+def test_isolation_via_swap_target_is_reported(client):
+    # 只有「换入 A 的专家 2」能算专家 2；隔离后重排必须避开，改省算
+    cap = skip_error_bound(2, 0.5) + 1e-9
+    t1 = _token("t1", "A", [0, 2], coefs=(0.5, 0.5), cap=cap)
+    st = client.post("/batch/open", json={
+        "swap_limit": 1, "cross_limit": 0,
+        "fault": {"card": "A", "expert_id": 0, "row": 1, "delta": 2.0},
+        "tokens": [t1],
+    }).json()
+    # 专家 0 组先送出并已整组核验修复；隔离 (A,0) 后重排复用它，
+    # 只补专家 2，因此仍可完整交付、误差界 0
+    assert st["bad_row"]["token_id"] == "t1"
+    rec = client.get("/tokens/t1").json()
+    assert rec["status"] == "delivered"
+    assert rec["fully_computed"] and rec["error_bound"] == 0.0
+    assert rec["skipped_experts"] == []
+    # 且没有任何 compute 再送到 (A,0)
+    assert all(not (c["card"] == "A" and c["expert_id"] == 0)
+               for c in client.fake.compute_log[1:])
+
+
+def test_swap_failure_after_isolation_replan_avoids_pair(client):
+    # 先造出隔离 (A,0)：一次坏行批次
+    client.post("/batch/open", json={
+        "swap_limit": 0, "cross_limit": 1,
+        "fault": {"card": "A", "expert_id": 0, "row": 1, "delta": 1.0},
+        "tokens": [_token("seed", "A", [0, 1], coefs=(0.5, 0.5), cap=0.01)],
+    })
+    assert client.get("/isolation").json()["isolated"]
+
+    base_calls = len(client.fake.compute_log)
+
+    # 新批：t1 需要专家 1（驻留 B，跨卡）与专家 2（换入 A）。注入第 1 次
+    # 换入失败后重排；全程不得再向已隔离的 (A,0) 送算
+    t1 = _token("t1", "A", [2, 1], coefs=(0.5, 0.5), cap=0.01)
+    st = client.post("/batch/open", json={
+        "swap_limit": 2, "cross_limit": 1, "fail_swap_index": 1,
+        "tokens": [t1],
+    }).json()
+    assert st["status"] == "delivered"
+    assert all(not (c["card"] == "A" and c["expert_id"] == 0)
+               for c in client.fake.compute_log[base_calls:])
+    assert st["status"] in ("delivered", "infeasible")
+    stages = [p["stage"] for p in st["plan_log"]]
+    assert "replan_after_failure" in stages
+
+
+def test_fault_not_triggered_when_pair_never_used(client):
+    t1 = _token("t1", "A", [0, 1], coefs=(0.5, 0.5), cap=0.01)
+    st = client.post("/batch/open", json={
+        "swap_limit": 0, "cross_limit": 1,
+        "fault": {"card": "B", "expert_id": 2, "row": 1, "delta": 1.0},
+        "tokens": [t1],
+    }).json()
+    assert st["fault"]["state"] == "not_triggered"
+    assert st["bad_row"] is None
+    assert st["isolated"] == []
+
+
+def test_fault_on_already_isolated_pair_is_rejected(client):
+    client.post("/batch/open", json={
+        "swap_limit": 0, "cross_limit": 1,
+        "fault": {"card": "A", "expert_id": 0, "row": 1, "delta": 1.0},
+        "tokens": [_token("seed", "A", [0, 1], coefs=(0.5, 0.5), cap=0.01)],
+    })
+    cap = skip_error_bound(0, 0.5) + 1e-9
+    st = client.post("/batch/open", json={
+        "swap_limit": 0, "cross_limit": 1,
+        "fault": {"card": "A", "expert_id": 0, "row": 1, "delta": 1.0},
+        "tokens": [_token("t1", "A", [0, 1], coefs=(0.5, 0.5), cap=cap)],
+    }).json()
+    assert st["fault"]["state"] == "rejected"
+    assert st["bad_row"] is None
+    # 全部 compute 都只涉及未被隔离的组合
+    assert all(not (c["card"] == "A" and c["expert_id"] == 0)
+               for c in client.fake.compute_log)
+
+
+def test_bad_row_in_last_compute_group_still_repaired(client):
+    # t1 先跨卡到 B 算专家 1，再换入 A 算专家 2；坏行落在最后一个 compute 组
+    t1 = _token("t1", "A", [1, 2], coefs=(0.5, 0.5), cap=0.01)
+    st = client.post("/batch/open", json={
+        "swap_limit": 1, "cross_limit": 1,
+        "fault": {"card": "A", "expert_id": 2, "row": 1, "delta": 2.0},
+        "tokens": [t1],
+    }).json()
+    assert st["status"] == "delivered"
+    assert st["bad_row"]["token_id"] == "t1"
+    assert st["bad_row"]["expert_id"] == 2
+    rec = client.get("/tokens/t1").json()
+    assert rec["fully_computed"] and rec["error_bound"] == 0.0
+    np.testing.assert_allclose(rec["output"], _exact(t1), atol=1e-12)
+
+
+def test_fault_after_swap_failure_replan_converges(client):
+    # 初始方案先用专家 0，随后换入专家 2；第一次换入失败后重排。
+    # 故障挂在 (A,2) 组合上，会在重排阶段才送到执行端。
+    t1 = _token("t1", "A", [0, 2], coefs=(0.5, 0.5), cap=0.01)
+    st = client.post("/batch/open", json={
+        "swap_limit": 3, "cross_limit": 0, "fail_swap_index": 1,
+        "fault": {"card": "A", "expert_id": 2, "row": 1, "delta": 0.75},
+        "tokens": [t1],
+    }).json()
+    assert st["failure"] is not None
+    assert st["fault"]["state"] == "injected"
+    assert st["bad_row"]["token_id"] == "t1"
+    assert st["isolated"][0]["expert_id"] == 2
+    assert st["status"] == "delivered"
+    rec = client.get("/tokens/t1").json()
+    assert rec["fully_computed"] and rec["error_bound"] == 0.0
+    np.testing.assert_allclose(rec["output"], _exact(t1), atol=1e-12)
+    stages = [p["stage"] for p in st["plan_log"]]
+    assert "replan_after_failure" in stages
